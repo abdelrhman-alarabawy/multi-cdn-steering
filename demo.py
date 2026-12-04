@@ -1,7 +1,7 @@
 """Replay the two explicit callback inputs in the worked example."""
 from types import SimpleNamespace
 
-from strategy.Team_Hassen23C import Strategy
+from cdn_strategy import Strategy
 
 
 def main():
