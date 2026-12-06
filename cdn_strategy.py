@@ -12,56 +12,85 @@ MEMBERS = ["Abdelrhman Hassen"]
 
 class Strategy:
     def select_cdn(self, ctx):
-        """Return one CDN number for the upcoming segment."""
-        seg = int(getattr(ctx, "segment_index", 0))
-        if not getattr(self, "ready", False) or seg < self.last_segment:
-            self.on_start(ctx)
-        if seg == self.last_segment:
+        """Choose one CDN for this viewer's next segment."""
+        if self._repeat_request(ctx):
             return self.choice
-        self.last_segment = seg
+
+        if self.choice is None:
+            choice = self._choose_starting_route(ctx)       # A. Join
+        else:
+            self._learn_from_last_download(ctx)             # B. Learn
+            choice = self._protect_playback(ctx)            # C. Handle trouble
+            if choice is None:
+                choice = self._compare_for_normal_playback(ctx)  # D. Stay or switch
+
+        return self._remember_choice(choice)
+
+    def _repeat_request(self, ctx):
+        """Start a new session if needed, or reuse a completed decision."""
+        segment = int(getattr(ctx, "segment_index", 0))
+        if not getattr(self, "ready", False) or segment < self.last_segment:
+            self.on_start(ctx)
+        if segment == self.last_segment:
+            return True
+
+        self.last_segment = segment
         self.buffer = max(0.0, self._num(getattr(ctx, "buffer_s", 0.0), 0.0))
         self.prices = getattr(ctx, "cdn_prices", None)
         if self.prices is None:
             self.prices = self.PRICE
-        current = getattr(ctx, "last_cdn", None)
-        if not isinstance(current, int) or not 0 <= current < self.n:
-            current = self.choice
+        self.current = getattr(ctx, "last_cdn", None)
+        if not isinstance(self.current, int) or not 0 <= self.current < self.n:
+            self.current = self.choice
+        return False
 
-        # 1. Read this viewer's last download for free, then update probe credit.
-        drop, stall, bitrate = self._passive(ctx, current, seg) if seg else (False, 0.0, 0.0)
-        first = self.choice is None
-        self._refill(seg)
-        alarm = drop or stall > 0.25
-        if not first and alarm:
-            self._arm_recovery(seg)
-        low_buffer = self.buffer < (2.0 if self.live else 1.0)
-        live_guard = self.live and (low_buffer or self.buffer < self.last_download_s)
+    def _choose_starting_route(self, ctx):
+        # A runner resuming partway through playback can supply download history.
+        self._learn_from_last_download(ctx)
+        self._probe_startup(ctx, self.last_segment)
+        urgent = self._check_for_trouble(ctx)
+        if urgent is not None:
+            return urgent
+        available = self._available(self.last_segment)
+        if self.dense:
+            measured = [c for c in available if self.verified[c] == self.last_segment]
+            available = measured or available
+        return self._assign(available, self.prices, self.buffer, startup=True)
 
-        # 2. At startup measure all routes. Later check the current or a recovering route.
-        if first:
-            self._probe_startup(ctx, seg)
-        else:
-            if self._hold_during_crowd(ctx, current, seg, live_guard):
-                self.choice = current
-                return current
-            self._monitor_current(ctx, current, seg, live_guard, alarm)
-            self._check_recovery(ctx, seg)
+    def _learn_from_last_download(self, ctx):
+        segment = self.last_segment
+        drop, stall, self.bitrate = False, 0.0, 0.0
+        if segment:
+            drop, stall, self.bitrate = self._passive(ctx, self.current, segment)
+        self._refill(segment)
+        self.alarm = drop or stall > 0.25
+        if self.choice is not None and self.alarm:
+            self._arm_recovery(segment)
+        self.low_buffer = self.buffer < (2.0 if self.live else 1.0)
 
-        # 3. If the current route fails or playback is at risk, compare fresh alternatives.
-        available = self._available(seg)
-        failed = current is not None and current not in available
-        unsafe = current is not None and low_buffer and bitrate > 0 and self.rate[current] < 0.90 * bitrate
-        if failed or unsafe or self._crowd_scan_due(current, seg, alarm):
-            choice = self._scan_alternatives(ctx, current, seg, failed, unsafe)
-        elif first:
-            measured = [c for c in available if self.verified[c] == seg]
-            choices = measured if self.dense and measured else available
-            choice = self._assign(choices, self.prices, self.buffer, startup=True)
-        else:
-            # 4. For an ordinary move, verify that the gain justifies switching.
-            choice = self._ordinary_choice(ctx, current, seg, low_buffer, alarm, bitrate)
-        if choice != current:
-            self.last_switch = seg
+    def _protect_playback(self, ctx):
+        segment = self.last_segment
+        live_guard = self.live and (self.low_buffer or self.buffer < self.last_download_s)
+        if self._hold_during_crowd(ctx, self.current, segment, live_guard):
+            return self.current
+        self._monitor_current(ctx, self.current, segment, live_guard, self.alarm)
+        self._check_recovery(ctx, segment)
+        return self._check_for_trouble(ctx)
+
+    def _check_for_trouble(self, ctx):
+        current = self.current
+        if current is None:
+            return None
+        segment = self.last_segment
+        failed = current not in self._available(segment)
+        unsafe = self.low_buffer and self.bitrate > 0 and self.rate[current] < 0.90 * self.bitrate
+        if failed or unsafe or self._crowd_scan_due(current, segment, self.alarm):
+            return self._scan_alternatives(ctx, current, segment, failed, unsafe)
+        return None
+
+    def _remember_choice(self, choice):
+        if choice != self.current:
+            self.last_switch = self.last_segment
         self.choice = int(choice)
         return self.choice
 
@@ -140,7 +169,9 @@ class Strategy:
             return current
         return rival
 
-    def _ordinary_choice(self, ctx, current, seg, low_buffer, alarm, bitrate):
+    def _compare_for_normal_playback(self, ctx):
+        current, seg = self.current, self.last_segment
+        low_buffer, alarm, bitrate = self.low_buffer, self.alarm, self.bitrate
         needs_help = (seg < 10 or seg <= self.rebalance_until or low_buffer or alarm
                       or (bitrate > 0 and self.rate[current] < 1.15 * bitrate))
         if seg - self.last_switch < self.MIN_DWELL or not needs_help:
